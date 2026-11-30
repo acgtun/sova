@@ -6,6 +6,7 @@ package io.strimzi.sova.metrics;
 
 import java.time.Duration;
 import java.util.Map;
+import java.util.OptionalInt;
 
 import io.prometheus.metrics.core.metrics.Counter;
 import io.prometheus.metrics.core.metrics.Gauge;
@@ -14,6 +15,7 @@ import io.prometheus.metrics.model.registry.MultiCollector;
 import io.prometheus.metrics.model.registry.PrometheusRegistry;
 import io.prometheus.metrics.model.snapshots.InfoSnapshot;
 import io.prometheus.metrics.model.snapshots.MetricSnapshots;
+import io.strimzi.sova.config.Shard;
 
 /**
  * Holds the most recently collected {@link MetricSnapshot} in a {@code volatile} field and
@@ -24,9 +26,10 @@ import io.prometheus.metrics.model.snapshots.MetricSnapshots;
  * atomic — it reflects exactly one collection cycle — and makes series disappear when they
  * leave the cluster, because nothing is carried over from the previous call.
  *
- * <p>{@code sova_collection_failures_total} and {@code sova_collection_duration_seconds} are
- * process-level series registered directly on the registry, not part of {@link MetricSnapshot}, so
- * invariant 6 (a scrape serves exactly one cycle) applies only to the Kafka series.
+ * <p>{@code sova_collection_failures_total}, {@code sova_collection_duration_seconds},
+ * {@code sova_shard_index} and {@code sova_shards} are process-level series registered
+ * directly on the registry, not part of {@link MetricSnapshot}, so invariant 6 (a scrape serves
+ * exactly one cycle) applies only to the Kafka series.
  */
 public class MetricsRegistry {
     /**
@@ -41,30 +44,10 @@ public class MetricsRegistry {
     private final PrometheusRegistry prometheusRegistry = new PrometheusRegistry();
 
     /**
-     * What a scrape serves before the first collection cycle completes: no brokers, no topics,
-     * no consumer groups. Readiness does not wait for a cycle, so this is what a scrape
-     * that races startup sees, with the last-success timestamp reading 0.
-     */
-    private static final MetricSnapshot EMPTY = new MetricSnapshot(
-        0,
-        Map.of(),
-        Map.of(),
-        Map.of(),
-        Map.of(),
-        Map.of(),
-        Map.of(),
-        Map.of(),
-        Map.of(),
-        Map.of(),
-        Map.of(),
-        Map.of(),
-        0L);
-
-    /**
      * The most recently collected cycle. Written by {@link #update(MetricSnapshot)} and read once
      * per scrape; the single volatile reference swap is what makes a scrape atomic.
      */
-    private volatile MetricSnapshot current = EMPTY;
+    private volatile MetricSnapshot current;
 
     /**
      * The constant build-info family. Built once at construction; nothing about it changes
@@ -92,19 +75,57 @@ public class MetricsRegistry {
     }
 
     /**
+     * Constructs the registry of an instance that does not share its cluster with other shards.
+     *
+     * @param buildInfo the build metadata to expose in {@code sova_build_info}
+     * @see #MetricsRegistry(BuildInfo, Shard)
+     */
+    public MetricsRegistry(BuildInfo buildInfo) {
+        this(buildInfo, Shard.SINGLE);
+    }
+
+    /**
      * Constructs the registry, registering the single {@link MultiCollector} plus the JVM and
      * process instrumentation.
      *
      * @param buildInfo the build metadata to expose in {@code sova_build_info}
+     * @param shard     this instance's shard, exposed as {@code sova_shard_index} and
+     *                  {@code sova_shards}. A shard that does not report the broker metrics
+     *                  leaves {@code kafka_brokers} out before the first cycle too, rather than
+     *                  reading 0 next to the shard that does report it
      */
-    public MetricsRegistry(BuildInfo buildInfo) {
+    public MetricsRegistry(BuildInfo buildInfo, Shard shard) {
+        // What a scrape serves before the first cycle completes: readiness does not wait for one.
+        this.current = new MetricSnapshot(
+            shard.ownsBrokerMetrics() ? OptionalInt.of(0) : OptionalInt.empty(),
+            Map.of(),
+            Map.of(),
+            Map.of(),
+            Map.of(),
+            Map.of(),
+            Map.of(),
+            Map.of(),
+            Map.of(),
+            Map.of(),
+            Map.of(),
+            Map.of(),
+            0L);
         this.infoSnapshot = MetricsSnapshotRenderer.buildInfo(buildInfo);
         prometheusRegistry.register(this::collectSnapshots);
         prometheusRegistry.register(collectionFailures);
         prometheusRegistry.register(collectionDuration);
+        registerConstant("sova_shard_index", "Index of the shard this instance reports, from 0", shard.index());
+        registerConstant("sova_shards",
+            "Number of shards the cluster's topics and consumer groups are split between", shard.count());
         // process_* and jvm_* families
         JvmMetrics.builder()
             .register(prometheusRegistry);
+    }
+
+    private void registerConstant(String name, String help, double value) {
+        Gauge gauge = Gauge.builder().name(name).help(help).build();
+        gauge.set(value);
+        prometheusRegistry.register(gauge);
     }
 
     /**

@@ -8,6 +8,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
+import java.util.OptionalInt;
 
 import io.prometheus.metrics.config.EscapingScheme;
 import io.prometheus.metrics.expositionformats.PrometheusTextFormatWriter;
@@ -50,7 +51,7 @@ public final class TestSnapshots {
      * Fluent builder for {@link MetricSnapshot}; unset families stay empty.
      */
     public static final class Builder {
-        private int brokerCount;
+        private OptionalInt brokerCount = OptionalInt.of(0);
         private Map<String, String> brokerAddresses = Map.of();
         private Map<String, Integer> topicPartitionCounts = Map.of();
         private Map<TopicPartition, PartitionMetrics> partitions = Map.of();
@@ -68,7 +69,12 @@ public final class TestSnapshots {
         }
 
         public Builder brokerCount(int value) {
-            brokerCount = value;
+            brokerCount = OptionalInt.of(value);
+            return this;
+        }
+
+        public Builder noBrokerCount() {
+            brokerCount = OptionalInt.empty();
             return this;
         }
 

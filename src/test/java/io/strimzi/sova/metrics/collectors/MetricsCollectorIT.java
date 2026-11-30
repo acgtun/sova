@@ -6,10 +6,13 @@ package io.strimzi.sova.metrics.collectors;
 
 import java.io.IOException;
 import java.time.Duration;
+import java.util.Collection;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
 import java.util.concurrent.ExecutionException;
 
 import org.apache.kafka.clients.admin.Admin;
@@ -28,13 +31,22 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+import io.strimzi.sova.config.Shard;
 import io.strimzi.sova.config.SovaConfig;
 import io.strimzi.sova.integration.KafkaTestResourceManager;
+import io.strimzi.sova.metrics.BuildInfo;
 import io.strimzi.sova.metrics.MetricsRegistry;
 import io.strimzi.sova.metrics.TestSnapshots;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 
 @SuppressWarnings("checkstyle:ClassDataAbstractionCoupling")
 class MetricsCollectorIT {
@@ -261,17 +273,187 @@ class MetricsCollectorIT {
                 "a group outside the include pattern must not be reported. Scrape was:\n" + scraped);
     }
 
+    /**
+     * Shards split the work, not the output: together they must export exactly the series one
+     * unsharded instance exports, each by one shard only. The groups commit to topics owned by
+     * other shards, so this also covers lag computed from lag-only topic data.
+     */
+    @Test
+    void shardsTogetherExportWhatOneInstanceExports() throws Exception {
+        int shards = 3;
+        int count = 6;
+        for (int i = 0; i < count; i++) {
+            admin.createTopics(List.of(new NewTopic("shard-topic-" + i, 2, (short) 1))).all().get();
+            produce("shard-topic-" + i, 0, 10);
+        }
+        Set<String> crossShardCommits = new HashSet<>();
+        for (int i = 0; i < count; i++) {
+            String group = "shard-group-" + i;
+            for (String topic : List.of("shard-topic-" + i, "shard-topic-" + (i + 1) % count)) {
+                commit(topic, 0, group, 4);
+                if (ownerOf(group, shards) != ownerOf(topic, shards)) {
+                    crossShardCommits.add(group + "/" + topic);
+                }
+            }
+        }
+        assertFalse(crossShardCommits.isEmpty(), "the test needs a group whose topic another shard owns");
+
+        Set<String> unsharded = shardSeries(TestSnapshots.scrape(collectWith(Map.of())));
+        Set<String> union = new HashSet<>();
+        int exported = 0;
+        for (int i = 0; i < shards; i++) {
+            String scraped = TestSnapshots.scrape(collectWith(shardEnv(i, shards)));
+            Set<String> series = shardSeries(scraped);
+            exported += series.size();
+            union.addAll(series);
+            assertEquals(i == 0, scraped.contains("kafka_brokers 1.0"),
+                    "only shard 0 exports kafka_brokers. Shard " + i + " scrape was:\n" + scraped);
+            assertEquals(i == 0, scraped.contains("kafka_broker_info{"),
+                    "only shard 0 exports kafka_broker_info. Shard " + i + " scrape was:\n" + scraped);
+        }
+
+        assertEquals(unsharded, union);
+        assertEquals(union.size(), exported, "a series was exported by more than one shard");
+        String crossCommit = crossShardCommits.iterator().next();
+        String group = crossCommit.substring(0, crossCommit.indexOf('/'));
+        String topic = crossCommit.substring(crossCommit.indexOf('/') + 1);
+        assertTrue(union.contains("kafka_consumergroup_lag{consumergroup=\"" + group
+                + "\",partition=\"0\",topic=\"" + topic + "\"} 6.0"), "lag across shards is missing: " + union);
+    }
+
+    /**
+     * A real broker must report a missing topic the way {@code collectForLag} expects, or a topic
+     * deleted while a group of another shard still has offsets on it would fail that shard's cycle.
+     */
+    @Test
+    void lagOnlyTopicThatDoesNotExistIsSkipped() throws Exception {
+        assertTrue(TopicCollector.collectForLag(admin, Set.of("lag-only-topic-that-does-not-exist"))
+                .topicPartitionCounts().isEmpty());
+    }
+
+    /**
+     * With more shards than names, or narrow regexes, a shard can own no topic and no group. Its
+     * cycle must still succeed, with empty Admin requests, and export no Kafka series for them.
+     */
+    @Test
+    void shardThatOwnsNothingCompletesItsCycle() throws Exception {
+        int shards = 2;
+        String topic = "lonely-topic";
+        String group = null;
+        for (int i = 0; group == null && i < 1000; i++) {
+            if (ownerOf("lonely-group-" + i, shards) == ownerOf(topic, shards)) {
+                group = "lonely-group-" + i;
+            }
+        }
+        admin.createTopics(List.of(new NewTopic(topic, 1, (short) 1))).all().get();
+        produce(topic, 0, 10);
+        commit(topic, 0, group, 4);
+        Map<String, String> owner = new HashMap<>(shardEnv(ownerOf(topic, shards), shards));
+        owner.put("STRIMZI_TOPIC_REGEX", topic);
+        owner.put("STRIMZI_GROUP_REGEX", group);
+        Map<String, String> other = new HashMap<>(owner);
+        other.putAll(shardEnv(1 - ownerOf(topic, shards), shards));
+
+        assertTrue(TestSnapshots.scrape(collectWith(owner)).contains("kafka_consumergroup_lag{consumergroup=\""
+                + group + "\",partition=\"0\",topic=\"" + topic + "\"} 6.0"), "the owner reports both");
+        String scraped = TestSnapshots.scrape(collectWith(other));
+
+        // The cycle succeeded: collectWith throws when it does not.
+        assertFalse(scraped.lines().anyMatch(line -> line.startsWith("kafka_topic_")
+                || line.startsWith("kafka_consumergroup_")), "nothing to report. Scrape was:\n" + scraped);
+    }
+
+    /**
+     * The group branch must look up only the reported topics of other shards. Looking up more
+     * would not change a single exported series, only cost Admin requests, so no other test
+     * would notice.
+     */
+    @Test
+    void groupBranchLooksUpOnlyReportedTopicsOfOtherShards() throws Exception {
+        int shards = 2;
+        String group = "lookup-group";
+        int shard = ownerOf(group, shards);
+        String own = nameOwnedBy("lookup-own-", shard, shards);
+        String foreign = nameOwnedBy("lookup-foreign-", 1 - shard, shards);
+        String excluded = nameOwnedBy("lookup-excluded-", 1 - shard, shards);
+        for (String topic : List.of(own, foreign, excluded)) {
+            admin.createTopics(List.of(new NewTopic(topic, 1, (short) 1))).all().get();
+            commit(topic, 0, group, 0);
+        }
+        Map<String, String> env = new HashMap<>(shardEnv(shard, shards));
+        env.put("STRIMZI_TOPIC_EXCLUDE_REGEX", "lookup-excluded-.*");
+        Admin recording = mock(Admin.class, delegatesTo(admin));
+
+        collectWith(recording, env);
+
+        verify(recording, times(1).description("the other shard's topic is looked up once"))
+                .describeTopics(naming(foreign));
+        verify(recording, times(1).description("the own topic comes from the topic branch alone"))
+                .describeTopics(naming(own));
+        verify(recording, never().description("the two branches describe different topics"))
+                .describeTopics(naming(own, foreign));
+        verify(recording, never().description("an excluded topic has no lag series, so it is not looked up"))
+                .describeTopics(naming(excluded));
+    }
+
     // -- helpers --
 
     /**
-     * Runs one collection cycle with extra filter variables and returns the registry it filled.
+     * Runs one collection cycle with extra variables and returns the registry it filled.
      */
-    private static MetricsRegistry collectWith(Map<String, String> filters) throws Exception {
-        Map<String, String> env = new HashMap<>(filters);
+    private static MetricsRegistry collectWith(Map<String, String> extraEnv) throws Exception {
+        return collectWith(admin, extraEnv);
+    }
+
+    private static MetricsRegistry collectWith(Admin client, Map<String, String> extraEnv) throws Exception {
+        Map<String, String> env = new HashMap<>(extraEnv);
         env.put("STRIMZI_KAFKA_ADMIN_CLIENT_CONFIGURATION", "bootstrap.servers=" + bootstrapServers);
-        MetricsRegistry filteredRegistry = new MetricsRegistry();
-        new MetricsCollector(admin, filteredRegistry, new SovaConfig(env::get)).collectInternal();
-        return filteredRegistry;
+        SovaConfig config = new SovaConfig(env::get);
+        MetricsRegistry collected = new MetricsRegistry(BuildInfo.load(), config.getShard());
+        new MetricsCollector(client, collected, config).collectInternal();
+        return collected;
+    }
+
+    private static Map<String, String> shardEnv(int index, int count) {
+        return Map.of("STRIMZI_SHARD_COUNT", String.valueOf(count), "STRIMZI_SHARD_INDEX", String.valueOf(index));
+    }
+
+    private static int ownerOf(String name, int shards) {
+        for (int i = 0; i < shards; i++) {
+            if (new Shard(i, shards).owns(name)) {
+                return i;
+            }
+        }
+        throw new AssertionError("no shard owns " + name);
+    }
+
+    /**
+     * @return a matcher for a {@code describeTopics} request that names all of the given topics
+     */
+    private static Collection<String> naming(String... topics) {
+        return argThat(request -> request.containsAll(List.of(topics)));
+    }
+
+    private static String nameOwnedBy(String prefix, int owner, int shards) {
+        for (int i = 0; i < 1000; i++) {
+            if (ownerOf(prefix + i, shards) == owner) {
+                return prefix + i;
+            }
+        }
+        throw new AssertionError("no " + prefix + " name owned by shard " + owner + " of " + shards);
+    }
+
+    /**
+     * @return the sample lines of a scrape that belong to this test's topics and groups
+     */
+    private static Set<String> shardSeries(String scraped) {
+        Set<String> series = new HashSet<>();
+        for (String line : scraped.split("\n")) {
+            if (!line.startsWith("#") && line.contains("\"shard-")) {
+                series.add(line);
+            }
+        }
+        return series;
     }
 
     private static void produce(String topic, int partition, int count)

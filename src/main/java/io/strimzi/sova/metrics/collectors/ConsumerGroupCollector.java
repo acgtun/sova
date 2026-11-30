@@ -7,8 +7,10 @@ package io.strimzi.sova.metrics.collectors;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.function.Predicate;
 
@@ -46,8 +48,8 @@ final class ConsumerGroupCollector {
      * Holds all consumer-group-level collected data.
      *
      * <p>{@link #collect(Admin, SovaConfig)} fills only {@code members}, {@code states} and
-     * {@code committedOffsets}, so that branch of a cycle needs no topic data and can run
-     * concurrently with the topic branch.
+     * {@code committedOffsets}, so it needs nothing from the topic branch and the two run
+     * concurrently.
      * {@link #computeLag(ConsumerGroupData, Predicate<String>, TopicData)} then fills the offset and lag
      * maps and drops {@code committedOffsets}.
      *
@@ -96,7 +98,8 @@ final class ConsumerGroupCollector {
     }
 
     /**
-     * Lists consumer groups and filters them by the configured include/exclude patterns.
+     * Lists consumer groups and keeps those that match the configured include/exclude patterns
+     * and belong to this instance's shard.
      *
      * @param admin  Kafka AdminClient
      * @param config application configuration, carrying the compiled group filters
@@ -128,11 +131,11 @@ final class ConsumerGroupCollector {
         List<String> groupIds = new ArrayList<>();
         for (GroupListing listing : allGroups) {
             if (CollectorUtils.matches(listing.groupId(), config.getGroupPattern(),
-                    config.getGroupExcludePattern())) {
+                    config.getGroupExcludePattern()) && config.getShard().owns(listing.groupId())) {
                 groupIds.add(listing.groupId());
             }
         }
-        LOGGER.debug("Consumer groups: {} total, {} after filtering", allGroups.size(), groupIds.size());
+        LOGGER.debug("Consumer groups: {} total, {} after filtering and sharding", allGroups.size(), groupIds.size());
         return groupIds;
     }
 
@@ -184,6 +187,30 @@ final class ConsumerGroupCollector {
         return withCommitted(members, states, CollectorUtils.resolveAll(futures, "committed offsets for group"));
     }
 
+    /**
+     * Lists the topics the collected groups have committed to, among those {@code include}
+     * accepts. A sharded instance uses it to find the topics it needs high-water marks for but
+     * does not collect itself.
+     *
+     * @param groups  what {@link #collect(Admin, SovaConfig)} returned
+     * @param include {@code true} for topics to list
+     * @return the matching topics
+     */
+    static Set<String> committedTopics(ConsumerGroupData groups, Predicate<String> include) {
+        // A topic is tested once, not once per committed partition of every group.
+        Set<String> tested = new HashSet<>();
+        Set<String> topics = new HashSet<>();
+        for (Map<TopicPartition, OffsetAndMetadata> offsets : groups.committedOffsets().values()) {
+            for (Map.Entry<TopicPartition, OffsetAndMetadata> e : offsets.entrySet()) {
+                String topic = e.getKey().topic();
+                if (e.getValue() != null && tested.add(topic) && include.test(topic)) {
+                    topics.add(topic);
+                }
+            }
+        }
+        return topics;
+    }
+
     private static ConsumerGroupData withCommitted(Map<String, Integer> members,
             Map<ConsumerGroupStateKey, Boolean> states,
             Map<String, Map<TopicPartition, OffsetAndMetadata>> committedOffsets) {
@@ -227,8 +254,7 @@ final class ConsumerGroupCollector {
      * Within such a topic, a series is emitted for every partition, carrying {@code -1} where the
      * group has not committed. The broker does not tell us about those gaps, because a spec with
      * no partition list returns only committed partitions, so we reconstruct them from the
-     * partition count {@link TopicCollector} already collected, with no extra AdminClient round
-     * trip.
+     * partition count {@link TopicCollector} collected.
      */
     private static void collectGroup(String gid,
             Map<TopicPartition, OffsetAndMetadata> offsets, Predicate<String> topicFilter,
@@ -292,9 +318,10 @@ final class ConsumerGroupCollector {
                 // Negative lag is reported as it comes out, never clamped to zero: a committed
                 // offset ahead of the high-water mark is a real anomaly, and rounding it away
                 // only hides it. One caveat — the high-water mark and the committed offset are
-                // read by two branches running concurrently, so they are never quite of the same
-                // instant and a busy partition can briefly show a small negative that means
-                // nothing. Alert on sustained negatives, not on a single sample.
+                // read by separate requests, for an instance's own topics in two branches running
+                // concurrently, so they are never quite of the same instant and a busy partition
+                // can briefly show a small negative that means nothing. Alert on sustained
+                // negatives, not on a single sample.
                 long lag = latest - committedOff;
                 lags.put(cgTpKey, lag);
                 lagSums.merge(cgTKey, lag, Long::sum);

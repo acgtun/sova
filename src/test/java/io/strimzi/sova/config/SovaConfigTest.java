@@ -186,6 +186,77 @@ class SovaConfigTest {
     }
 
     @Test
+    void notShardedByDefault() {
+        SovaConfig config = fromEnv(Map.of(CLIENT_CONFIG_ENV, BOOTSTRAP));
+
+        assertEquals(Shard.SINGLE, config.getShard());
+        assertEquals(300_000L, config.getCollectTimeoutMs());
+    }
+
+    @Test
+    void shardVariablesAreValidatedAndNameTheVariable() {
+        assertNamesVariable("STRIMZI_SHARD_COUNT", "0");
+        assertNamesVariable("STRIMZI_SHARD_COUNT", "-2");
+        assertNamesVariable("STRIMZI_SHARD_COUNT", "three");
+        assertNamesVariable("STRIMZI_SHARD_COUNT", String.valueOf(Integer.MAX_VALUE + 1L));
+        assertNamesVariable("STRIMZI_SHARD_INDEX", "1");
+        assertNamesVariable("STRIMZI_SHARD_INDEX", "-1");
+
+        assertShardIndexRejected("3", "3");
+        assertShardIndexRejected("3", "x");
+        // What a pod gets from the downward API when it has no pod index label. Starting as
+        // shard 0 would silently report the same slice as the real shard 0.
+        assertShardIndexRejected("3", "");
+    }
+
+    @Test
+    void shardIndexIsRequiredWhenSharded() {
+        IllegalStateException e = assertThrows(IllegalStateException.class, () -> fromEnv(Map.of(
+                CLIENT_CONFIG_ENV, BOOTSTRAP,
+                "STRIMZI_SHARD_COUNT", "3")));
+
+        assertTrue(e.getMessage().contains("STRIMZI_SHARD_INDEX"), "was: " + e.getMessage());
+    }
+
+    private static void assertShardIndexRejected(String count, String index) {
+        IllegalStateException e = assertThrows(IllegalStateException.class, () -> fromEnv(Map.of(
+                CLIENT_CONFIG_ENV, BOOTSTRAP,
+                "STRIMZI_SHARD_COUNT", count,
+                "STRIMZI_SHARD_INDEX", index)));
+
+        assertTrue(e.getMessage().contains("STRIMZI_SHARD_INDEX"), "was: " + e.getMessage());
+    }
+
+    @Test
+    void shardedCycleDeadlineCoversTheExtraLagRequests() {
+        SovaConfig config = shard(1, 3);
+
+        assertEquals(60_000L, config.getAdminApiTimeoutMs());
+        assertEquals(480_000L, config.getCollectTimeoutMs());
+    }
+
+    @Test
+    void toStringShowsTheShard() {
+        String logged = shard(1, 3).toString();
+
+        assertTrue(logged.contains("shardIndex=1") && logged.contains("shardCount=3"), "was: " + logged);
+    }
+
+    @Test
+    void shardComesFromTheIndexAndCountVariables() {
+        assertEquals(new Shard(2, 3), shard(2, 3).getShard());
+        // A count of 1 needs no index, and tolerates the only valid one.
+        assertEquals(Shard.SINGLE, shard(0, 1).getShard());
+    }
+
+    private static SovaConfig shard(int index, int count) {
+        return fromEnv(Map.of(
+                CLIENT_CONFIG_ENV, BOOTSTRAP,
+                "STRIMZI_SHARD_COUNT", String.valueOf(count),
+                "STRIMZI_SHARD_INDEX", String.valueOf(index)));
+    }
+
+    @Test
     void invalidAdminTimeoutFailsWithKafkasMessageNamingTheKey() {
         ConfigException e = assertThrows(ConfigException.class, () -> fromEnv(Map.of(
                 CLIENT_CONFIG_ENV, BOOTSTRAP + "default.api.timeout.ms=abc\n")));

@@ -55,10 +55,11 @@ final class MetricsSnapshotRenderer {
      * @return the families to expose for this scrape
      */
     static MetricSnapshots from(MetricSnapshot s, InfoSnapshot buildInfo) {
-        return MetricSnapshots.builder()
-            .metricSnapshot(scalar("kafka_brokers",
+        MetricSnapshots.Builder builder = MetricSnapshots.builder();
+        s.brokerCount().ifPresent(count -> builder.metricSnapshot(scalar("kafka_brokers",
                 "Number of Brokers in the Kafka Cluster.",
-                s.brokerCount()))
+                count)));
+        return builder
             .metricSnapshot(brokerInfo(s.brokerAddresses()))
             .metricSnapshot(family("kafka_topic_partitions",
                 "Number of partitions for this Topic.",

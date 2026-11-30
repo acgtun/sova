@@ -62,7 +62,7 @@ public class Main {
         LOGGER.info(config.toString());
 
         Admin admin = KafkaAdminClient.create(config);
-        MetricsRegistry registry = new MetricsRegistry(buildInfo);
+        MetricsRegistry registry = new MetricsRegistry(buildInfo, config.getShard());
         MetricsCollector collector = new MetricsCollector(admin, registry, config);
 
         ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor(Thread.ofVirtual().factory());

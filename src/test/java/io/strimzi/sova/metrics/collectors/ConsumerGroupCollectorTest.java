@@ -9,6 +9,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Predicate;
 
 import org.apache.kafka.clients.admin.Admin;
@@ -301,6 +302,54 @@ class ConsumerGroupCollectorTest {
                 "commits on an excluded topic must produce no lag series, got: " + result.lags());
         assertTrue(result.currentOffsetSums().isEmpty());
         assertTrue(result.lagSums().isEmpty());
+    }
+
+    @Test
+    void committedTopicsAreTheAcceptedTopicsWithARealCommitEachTestedOnce() {
+        Map<TopicPartition, OffsetAndMetadata> onlyNull = new HashMap<>();
+        onlyNull.put(new TopicPartition("never-committed", 0), null);
+        ConsumerGroupData groups = withCommitted(Map.of(
+                "g1", Map.of(new TopicPartition("shared", 0), new OffsetAndMetadata(1L),
+                        new TopicPartition("rejected", 0), new OffsetAndMetadata(1L)),
+                "g2", Map.of(new TopicPartition("shared", 1), new OffsetAndMetadata(1L)),
+                "g3", onlyNull));
+
+        Map<String, Integer> tests = new HashMap<>();
+        Set<String> topics = ConsumerGroupCollector.committedTopics(groups, topic -> {
+            tests.merge(topic, 1, Integer::sum);
+            return !"rejected".equals(topic);
+        });
+
+        assertEquals(Set.of("shared"), topics);
+        assertEquals(Map.of("shared", 1, "rejected", 1), tests,
+                "a topic is tested once however many groups and partitions commit to it");
+    }
+
+    /**
+     * On a sharded instance a group can commit to a topic another shard reports. Its lag must
+     * come out the same once that topic's lag-only data is added, while the topic data the shard
+     * exports stays its own.
+     */
+    @Test
+    void lagOnATopicCollectedOnlyForLagMatchesAnOwnedTopic() {
+        TopicPartition owned = new TopicPartition("owned", 0);
+        TopicPartition foreign = new TopicPartition("foreign", 0);
+        ConsumerGroupData groups = withCommitted(Map.of("g", Map.of(
+                owned, new OffsetAndMetadata(10L),
+                foreign, new OffsetAndMetadata(30L))));
+        TopicData ownTopics = topicData(Map.of("owned", 1), Map.of(owned, 15L));
+        TopicData lagOnly = topicData(Map.of("foreign", 2), Map.of(foreign, 50L));
+
+        TopicData merged = ownTopics.withLagTopics(lagOnly);
+        ConsumerGroupData result = ConsumerGroupCollector.computeLag(groups, ALL_TOPICS, merged);
+
+        assertEquals(5L, result.lags().get(new ConsumerGroupTopicPartitionKey("g", "owned", "0")));
+        assertEquals(20L, result.lags().get(new ConsumerGroupTopicPartitionKey("g", "foreign", "0")));
+        assertEquals(-1L, result.lags().get(new ConsumerGroupTopicPartitionKey("g", "foreign", "1")),
+                "the partition count of a lag-only topic still drives the -1 of uncommitted partitions");
+        assertEquals(Map.of("owned", 1), ownTopics.topicPartitionCounts(),
+                "merging must not leak lag-only topics into the shard's own topic data");
+        assertSame(ownTopics, ownTopics.withLagTopics(TopicData.EMPTY));
     }
 
     private static ConsumerGroupData withCommitted(

@@ -80,6 +80,8 @@ The `/metrics` endpoint is served over plain HTTP.
 | `sova_last_successful_collection_timestamp_seconds` | —                                            | Unix timestamp of the last successful collection cycle, 0 if none has completed                                                                                                         |
 | `sova_collection_failures_total` | — | Collection cycles that ended without publishing a snapshot |
 | `sova_collection_duration_seconds` | — | Duration of the last finished collection cycle, successful or failed |
+| `sova_shard_index` | — | Index of the shard this instance reports, `0` when not sharded; see [Sharding](#sharding) |
+| `sova_shards` | — | Number of shards the cluster's topics and consumer groups are split between, `1` when not sharded |
 
 The `process_*` and `jvm_*` families are exported too.
 
@@ -108,6 +110,8 @@ The `process_*` and `jvm_*` families are exported too.
 | `STRIMZI_METRICS_PORT`                     | `9404`       | Port for `/metrics` endpoint; must differ from `STRIMZI_MANAGEMENT_PORT`                                                  |
 | `STRIMZI_MANAGEMENT_PORT`                  | `8080`       | Port for `/healthy` and `/ready` endpoints                                                                                |
 | `STRIMZI_COLLECT_INTERVAL_MS`              | `30000`      | Metrics collection interval in milliseconds                                                                               |
+| `STRIMZI_SHARD_COUNT`                      | `1`          | Number of Sova instances splitting one cluster's topics and consumer groups; see [Sharding](#sharding)                    |
+| `STRIMZI_SHARD_INDEX`                      | —            | This instance's shard, from `0` to `STRIMZI_SHARD_COUNT - 1`; required when `STRIMZI_SHARD_COUNT` is greater than 1       |
 | `STRIMZI_LOG_LEVEL`                        | `INFO`       | Root log level                                                                                                            |
 | `STRIMZI_AC_LOG_LEVEL`                     | `WARN`       | Log level for the `org.apache.kafka` logger                                                                               |
 
@@ -122,6 +126,78 @@ The deadline is a backstop for a cycle that never returns, not a way to detect a
 It is sized so that a slow but healthy cycle is never cut off: the longest branch makes 4 sequential Admin calls, and one more call is added as margin.
 A cycle that misses the deadline is abandoned, logs a WARN, and counts in `sova_collection_failures_total`; the previous snapshot keeps being served.
 A dead cluster is still counted as a failed cycle after about one API timeout, not the full deadline, because the first call in each branch fails on its own.
+
+With sharding enabled, the deadline is 8 × the per-call timeout (480 s by default), because the consumer group branch can then wait for 3 more requests in sequence (see [Sharding](#sharding)).
+
+### Sharding
+
+One instance collects every topic and consumer group in each cycle.
+On a cluster with very many partitions or consumer groups, a cycle can take longer than the collection interval, and one scrape becomes very large.
+To split the work, run several instances against the same cluster with the same `STRIMZI_SHARD_COUNT` and a different `STRIMZI_SHARD_INDEX` each.
+The include and exclude regexes must be the same on all of them.
+
+- Each topic and each consumer group is reported by exactly one shard, chosen from its name alone (CRC-32 of the name, then [jump consistent hash](https://arxiv.org/abs/1406.2294)).
+  Topics and groups are assigned independently, and instances do not talk to each other.
+- `kafka_brokers` and `kafka_broker_info` are reported by shard `0` only.
+- The include and exclude regexes apply first; sharding then splits what they select.
+- Lag is complete on every shard: a group whose topic belongs to another shard still gets its lag series.
+  Its shard fetches partition counts and latest offsets for those topics only, without reporting `kafka_topic_*` series for them.
+
+Every Kafka series therefore comes from one instance, and a `sum()` over all instances counts each series once.
+The `sova_*`, `process_*` and `jvm_*` families are exported by every instance.
+A group's series and the `kafka_topic_*` series of its topic often come from different instances, so a query that joins them has to leave the instance labels out of the match, for example with `on (job, topic, partition)` when `job` identifies the Kafka cluster.
+
+Two things limit what adding shards saves:
+
+- Every shard still lists the topics and the consumer groups of the whole cluster in each cycle, and the topic listing carries the metadata of every partition.
+- A shard looks up the partition metadata and latest offsets of the other shards' topics that its groups have committed offsets on.
+  A topic consumed by groups of several shards is therefore looked up by each of those shards.
+
+The describe and offset requests otherwise cover only a shard's own topics and groups.
+
+A cycle fails when every lookup of one kind fails, and on a shard that can be a small set, down to a single topic whose partitions have no leader.
+Two cases are not failures for the topics of other shards: a topic that no longer exists is skipped, and when none of their latest offsets can be read, the lag of their committed partitions is left out of that cycle and the cycle still counts as successful.
+The second case shows only as a warning in the log and as `kafka_consumergroup_lag_sum` going absent for those topics, so alert on that as well (see the note on `absent_over_time` above).
+
+A StatefulSet can set the index from the pod index label (Kubernetes 1.28 or newer):
+
+```yaml
+env:
+  - name: STRIMZI_SHARD_COUNT
+    value: "3"
+  - name: STRIMZI_SHARD_INDEX
+    valueFrom:
+      fieldRef:
+        fieldPath: metadata.labels['apps.kubernetes.io/pod-index']
+```
+
+Each index from `0` to `STRIMZI_SHARD_COUNT - 1` must run exactly once.
+While a shard is down or restarting, its topics and groups have no series, and while shard `0` is down there are no broker series.
+Every instance exports `sova_shard_index` and `sova_shards`, so a wrong set of instances can be alerted on.
+In these expressions `job` stands for whatever label identifies the instances of one Kafka cluster:
+
+```promql
+# the number of instances is not the shard count
+count by (job) (sova_shard_index) != max by (job) (sova_shards)
+# the instances do not cover every index: one is missing while another runs twice
+count by (job) (count_values by (job) ("index", sova_shard_index)) != max by (job) (sova_shards)
+# instances disagree on the shard count
+min by (job) (sova_shards) != max by (job) (sova_shards)
+```
+
+The first two are true while an instance restarts, and all three can be true for the whole rollout while the count is being changed, so give the alerts a `for` duration and silence them for a planned change of the count.
+None of them can fire when every instance is down, and an instance that is up but failing its cycles keeps serving its last snapshot, so alert on `up` and on each instance's `sova_last_successful_collection_timestamp_seconds` as well.
+
+Changing `STRIMZI_SHARD_COUNT` moves as few topics and groups as possible.
+Going from `N` to `N + 1` moves about one name in `N + 1`, all of them to the new shard; removing the shard with the highest index returns exactly those names to the shards they came from.
+No name moves between two shards that exist both before and after, so most series keep their instance.
+Until every instance runs with the new count, the names that move are exported by two instances or by none, depending on the order in which the instances change:
+
+- Adding a shard: the names that move are exported twice, not lost, if the new instance has completed a cycle before the others get the new count.
+  When `replicas` and `STRIMZI_SHARD_COUNT` are raised in one change, a StatefulSet creates the new pod first and restarts the others once it is ready.
+  `/ready` does not wait for a cycle, so to get that overlap set `minReadySeconds` to more than the time one cycle takes (`sova_collection_duration_seconds`) plus one scrape interval.
+- Removing a shard: only the highest index can be removed.
+  A StatefulSet stops that pod first when `replicas` and `STRIMZI_SHARD_COUNT` are lowered in one change, so its names have no series until the remaining pods have restarted with the new count.
 
 ### Health endpoints
 

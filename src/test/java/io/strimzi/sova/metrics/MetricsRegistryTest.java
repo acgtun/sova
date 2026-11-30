@@ -11,6 +11,7 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 
+import io.strimzi.sova.config.Shard;
 import io.strimzi.sova.metrics.MetricSnapshot.ConsumerGroupStateKey;
 import io.strimzi.sova.metrics.MetricSnapshot.ConsumerGroupTopicKey;
 import io.strimzi.sova.metrics.MetricSnapshot.ConsumerGroupTopicPartitionKey;
@@ -86,7 +87,9 @@ class MetricsRegistryTest {
                 "sova_last_successful_collection_timestamp_seconds",
                 "sova_build",
                 "sova_collection_failures",
-                "sova_collection_duration_seconds")) {
+                "sova_collection_duration_seconds",
+                "sova_shard_index",
+                "sova_shards")) {
             assertTrue(actualNames.contains(name),
                     "Expected metric '" + name + "' not found among registered names: " + actualNames);
         }
@@ -176,8 +179,36 @@ class MetricsRegistryTest {
                 "broker count must read zero before the first cycle, got:\n" + scraped);
         assertTrue(scraped.contains("sova_build_info"),
                 "build info must be exported before the first cycle, got:\n" + scraped);
+        assertTrue(scraped.contains("sova_shard_index 0.0") && scraped.contains("sova_shards 1.0"),
+                "an instance that is not sharded reports shard 0 of 1, got:\n" + scraped);
         assertTrue(scraped.contains("sova_last_successful_collection_timestamp_seconds 0.0"),
                 "a never-collected exporter must read 0, not the current time. Scrape was:\n" + scraped);
+    }
+
+    /**
+     * A shard that does not report the broker metrics must leave {@code kafka_brokers} out, before
+     * the first cycle as well as after it: a {@code 0} next to the real count from shard 0 would
+     * trip any {@code kafka_brokers < N} alert.
+     *
+     * @throws IOException if the text writer fails
+     */
+    @Test
+    void shardWithoutBrokerMetricsNeverExportsKafkaBrokers() throws IOException {
+        MetricsRegistry shard = new MetricsRegistry(new BuildInfo("1", "r", "b", "21"), new Shard(1, 3));
+        assertFalse(scrape(shard).contains("kafka_brokers"),
+                "kafka_brokers must be absent before the first cycle, got:\n" + scrape(shard));
+        assertTrue(scrape(shard).contains("sova_shard_index 1.0"), "got:\n" + scrape(shard));
+        assertTrue(scrape(shard).contains("sova_shards 3.0"), "got:\n" + scrape(shard));
+
+        shard.update(TestSnapshots.builder()
+                .noBrokerCount()
+                .topicPartitionCounts(Map.of("t", 1))
+                .collectedAtMs(1_000L)
+                .build());
+        String scraped = scrape(shard);
+
+        assertFalse(scraped.contains("kafka_brokers"), "got:\n" + scraped);
+        assertTrue(scraped.contains("kafka_topic_partitions{topic=\"t\"} 1.0"), "got:\n" + scraped);
     }
 
     /**

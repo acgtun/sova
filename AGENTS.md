@@ -25,6 +25,8 @@ Validates and compiles all regexes, numeric values, and the Kafka client propert
 The public `SovaConfig(UnaryOperator<String> env)` constructor takes the environment lookup so tests can inject an environment; the no-argument constructor passes `System::getenv`.
 Effectively immutable after creation; safe to read from any thread.
 
+**`config/Shard`** — Record holding this instance's shard index and the shard count, and the only place that decides which instance reports a topic, a consumer group, or the broker metrics (see invariant 11).
+
 **`kafka/KafkaAdminClient`** — Factory that creates and configures the `Admin` client.
 Passes the Kafka client properties from `SovaConfig.getKafkaAdminClientConfiguration()` (`bootstrap.servers`, TLS, SASL and any other client setting) as they are and adds nothing: without a user `default.api.timeout.ms`, Kafka's own default (60 s) applies.
 `SovaConfig.getAdminApiTimeoutMs()` mirrors the client's effective per-call timeout, read through Kafka's own `AdminClientConfig` (which supplies the defaults and validates, throwing `ConfigException`): the user's `default.api.timeout.ms`, otherwise the larger of its default and `request.timeout.ms`, as `KafkaAdminClient.configureDefaultApiTimeoutMs` does. It is used only to compute the cycle deadline.
@@ -32,6 +34,7 @@ There is no Sova-side security logic: whoever sets the variable decides the mech
 
 **`metrics/MetricsRegistry`** — Holds the most recently collected `MetricSnapshot` in a `volatile` field and registers a single `MultiCollector`, plus the JVM/process instrumentation, with a `PrometheusRegistry` it owns (deliberately not `defaultRegistry` — see invariant 8).
 `sova_collection_failures_total` and `sova_collection_duration_seconds` are process-level series registered directly on the registry through `recordCycle(Duration, boolean)`, not part of `MetricSnapshot`; invariant 6 applies only to the Kafka series.
+`sova_shard_index` and `sova_shards` are constant gauges, also registered directly on the registry and set once from the `Shard`.
 `update(MetricSnapshot)` is one reference swap; every scrape reads that reference once and builds all metric families from it via `MetricsSnapshotRenderer`.
 
 **`metrics/MetricSnapshot`** — The record carrying one collection cycle, plus the `PartitionMetrics` value and the three composite-key records used as map keys.
@@ -45,12 +48,12 @@ Separate from `MetricsRegistry` because the Prometheus snapshot model types woul
 `load()` reads the `git.properties` file that `git-commit-id-maven-plugin` writes into `target/classes` (restricted to three keys in `pom.xml`) plus the running JVM; any field that is missing or blank becomes `unknown`.
 Without a `.git` directory at build time the plugin omits the revision and branch keys, so those two are `unknown` while the version is still known.
 There is no resource filtering.
-`MetricsRegistry` has a public constructor taking a `BuildInfo` so `Main` and tests can inject one.
+`MetricsRegistry` has public constructors taking a `BuildInfo`, and the `Shard` as well, so `Main` and tests can inject them.
 
 **`metrics/collectors/MetricsCollector`** — Class scheduled periodically on a virtual thread.
-Orchestrates one collection cycle by running `BrokerCollector`, `TopicCollector`, and `ConsumerGroupCollector` concurrently on virtual threads, then computes lag from their results, assembles a `MetricSnapshot` and calls `registry.update(snapshot)`.
+Orchestrates one collection cycle by running `BrokerCollector` (only on the shard that reports the broker metrics), `TopicCollector`, and `ConsumerGroupCollector` concurrently on virtual threads, then computes lag from their results, assembles a `MetricSnapshot` and calls `registry.update(snapshot)`.
 `collect()` never throws — a scheduled task that throws is cancelled silently and never runs again, which would freeze the pod without ever failing liveness.
-Every wait on a branch is bounded by one deadline for the whole cycle, `SovaConfig.getCollectTimeoutMs()` (5 × `getAdminApiTimeoutMs()`; the reasoning is on `SovaConfig.CYCLE_API_CALLS`); missing it throws `java.util.concurrent.TimeoutException`, the branches are interrupted, and the cycle fails.
+Every wait on a branch is bounded by one deadline for the whole cycle, `SovaConfig.getCollectTimeoutMs()` (5 × `getAdminApiTimeoutMs()`, or 8 × on a sharded instance; the reasoning is on `SovaConfig.CYCLE_API_CALLS` and `SHARDED_CYCLE_API_CALLS`); missing it throws `java.util.concurrent.TimeoutException`, the branches are interrupted, and the cycle fails.
 Failures are swallowed by level: `InterruptedException` restores the interrupt flag and logs DEBUG (shutdown, not a failure), the deadline's `TimeoutException` logs WARN, any other `Exception` logs WARN, `Throwable` logs ERROR.
 None of them update the registry's snapshot, so stale metrics continue to be served.
 Every finished cycle calls `registry.recordCycle(elapsed, succeeded)`; the `TimeoutException`, `Exception` and `Throwable` paths count as failures, the `InterruptedException` path records nothing.
@@ -63,16 +66,19 @@ Calls `describeCluster()` and returns broker count and address map as a `BrokerD
 Calls `listTopics()` (with `listInternal(true)`, so `__consumer_offsets` and `__transaction_state` are reported, as in Kafka Exporter; `STRIMZI_TOPIC_EXCLUDE_REGEX=__.*` drops them) + `describeTopics()` for topic/partition topology, then `listOffsets()` (latest+earliest) for offsets.
 Uses per-element futures so a single deleted topic does not abort the whole cycle.
 Returns a `TopicData` record.
+`collectForLag()` is the smaller lookup a sharded instance makes for topics of other shards: partition counts and latest offsets only (see invariant 11).
 
 **`metrics/collectors/ConsumerGroupCollector`** — Stateless collector.
 `collect()` calls `listGroups()` to list and filter consumer groups, `describeConsumerGroups()` for membership/state, and `listConsumerGroupOffsets()` for committed offsets; it needs no topic data, so it runs concurrently with `TopicCollector`.
 `computeLag()` is a separate pure step, run by `MetricsCollector` once both branches are in: it computes offsets and lag against the `TopicData`.
+`committedTopics()` lists the topics the collected groups have committed offsets on, which is how a sharded instance finds the topics to pass to `collectForLag()`.
 Uses per-element futures so a single deleted group does not abort the whole cycle.
 `listGroups()` follows the same rule through `requireUsableListing()`: its `valid()` future never fails, so an empty listing with an error from every broker (counted with `describeCluster()`, only on that path) throws `CollectionFailedException` rather than publishing a cycle with no group series.
 Returns a `ConsumerGroupData` record.
 
 **`metrics/collectors/CollectorUtils`** — Stateless helpers shared by all three collectors: `matches(value, include, exclude)` applies the include/exclude pattern pair, and `resolveAll(futures, kind)` resolves a map of per-element `KafkaFuture` values, dropping failures individually instead of failing the whole batch.
 If every element of a non-empty batch fails, `resolveAll` throws `CollectionFailedException` instead, so a total failure (for example a revoked ACL) is not published as an empty successful cycle.
+The overload taking an `absent` predicate leaves out, and does not count as failed, an element whose failure is a normal answer.
 
 **`http/HttpServers`** — Owns both JDK `HttpServer` listeners: applies the JDK resource limits the platform leaves unset, registers the contexts, starts them on virtual-thread executors, and stops them on close.
 `/metrics` is served by Prometheus' own `MetricsHandler`; `/healthy` and `/ready` by Sova's handlers.
@@ -148,6 +154,12 @@ mvn test -Dtest=MetricsRegistryTest
     `MetricsCollector` never calls `Future.get()` without a timeout: each wait uses the time left until the cycle deadline, `SovaConfig.getCollectTimeoutMs()`.
     A branch stuck in the AdminClient would otherwise hold the single scheduler thread forever, and since `/healthy` and `/ready` are always 200, nothing would restart the pod.
     Branches must block only in interruptible waits (today every branch wait is `KafkaFuture.get()`), because after the deadline `close()` waits for the interrupted branches to unwind.
+11. **With sharding, every Kafka series comes from exactly one instance.**
+    `Shard.owns()` assigns each topic and each group to one shard from its name alone (CRC-32 of the UTF-8 name, then jump consistent hash); `Shard.ownsBrokerMetrics()` gives the broker metrics to shard 0, whose registry alone starts with `kafka_brokers 0`.
+    Lag does not depend on topic ownership: on a sharded instance the group branch calls `TopicCollector.collectForLag()` for the topics its groups commit to that another shard owns, and `computeLag()` reads them through `TopicData.withLagTopics()`; the topic series still come from the instance's own topics only.
+    Those topic names come from committed offsets, which the broker drops only shortly after a topic is deleted, so `collectForLag()` treats `UnknownTopicOrPartitionException` as an absent topic and not as a failed lookup.
+    Its `listOffsets` batch can be a single topic, so when every lookup in it fails the lag of their committed partitions is left out instead of failing the cycle.
+    Never change the hash: instances of different versions must agree on ownership during a rolling update, and `ShardTest` pins the owner of fixed names.
 
 ---
 
@@ -173,6 +185,8 @@ Sova is configured only through environment variables.
 | `STRIMZI_METRICS_PORT`                     | Metrics port (default 9404); must differ from `STRIMZI_MANAGEMENT_PORT`                                                                                                   |
 | `STRIMZI_MANAGEMENT_PORT`                  | Management port (default 8080)                                                                                                  |
 | `STRIMZI_COLLECT_INTERVAL_MS`              | Collection interval in milliseconds (default 30000)                                                                             |
+| `STRIMZI_SHARD_COUNT`                      | Number of instances splitting the cluster's topics and groups (default 1)                                                       |
+| `STRIMZI_SHARD_INDEX`                      | This instance's shard, `0` to count - 1; required when `STRIMZI_SHARD_COUNT` > 1                                                |
 
 `STRIMZI_LOG_LEVEL` and `STRIMZI_AC_LOG_LEVEL` are read by `log4j2.properties`.
 

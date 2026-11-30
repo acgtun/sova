@@ -13,13 +13,17 @@ import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
 
+import org.apache.kafka.clients.admin.Admin;
+import org.apache.kafka.clients.admin.NewTopic;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import io.strimzi.sova.config.Shard;
 import io.strimzi.sova.integration.KafkaTestResourceManager;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -83,6 +87,50 @@ class MainSmokeIT {
             sova.destroy();
             sova.waitFor();
         }
+    }
+
+    /**
+     * The shard variables must reach both the collector and the registry of the real process: a
+     * shard other than 0 reports its own topic and not another shard's, says which shard it is,
+     * and exports no broker metrics.
+     */
+    @Test
+    void shardOtherThanZeroReportsItsOwnTopicsAndItsShardButNoBrokerMetrics() throws Exception {
+        Shard shard = new Shard(1, 2);
+        String own = topicOwnedBy(shard, true);
+        String other = topicOwnedBy(shard, false);
+        String clientConfig = "bootstrap.servers=" + kafkaManager.getBootstrapServers() + "\n";
+        try (Admin admin = Admin.create(Map.of("bootstrap.servers", kafkaManager.getBootstrapServers()))) {
+            admin.createTopics(List.of(new NewTopic(own, 1, (short) 1), new NewTopic(other, 1, (short) 1))).all().get();
+        }
+        int metricsPort = freePort();
+        Process sova = startSova(metricsPort, freePort(),
+                Map.of("STRIMZI_KAFKA_ADMIN_CLIENT_CONFIGURATION", clientConfig,
+                        "STRIMZI_SHARD_COUNT", String.valueOf(shard.count()),
+                        "STRIMZI_SHARD_INDEX", String.valueOf(shard.index())),
+                null);
+        try {
+            String metrics = awaitMetric(metricsPort, "kafka_topic_partitions{topic=\"" + own + "\"} 1.0").body();
+
+            assertFalse(metrics.contains("topic=\"" + other + "\""),
+                    "a topic of another shard must not be exported, was: " + metrics);
+            assertTrue(metrics.contains("sova_shard_index 1.0") && metrics.contains("sova_shards 2.0"),
+                    "the shard must be exported, was: " + metrics);
+            assertFalse(metrics.contains("kafka_broker"),
+                    "only shard 0 exports the broker metrics, was: " + metrics);
+        } finally {
+            sova.destroy();
+            sova.waitFor();
+        }
+    }
+
+    private static String topicOwnedBy(Shard shard, boolean owned) {
+        for (int i = 0; i < 1000; i++) {
+            if (shard.owns("smoke-shard-topic-" + i) == owned) {
+                return "smoke-shard-topic-" + i;
+            }
+        }
+        throw new AssertionError("no topic with owned=" + owned + " for " + shard);
     }
 
     @Test

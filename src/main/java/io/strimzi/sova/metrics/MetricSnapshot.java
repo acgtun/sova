@@ -5,6 +5,7 @@
 package io.strimzi.sova.metrics;
 
 import java.util.Map;
+import java.util.OptionalInt;
 
 import org.apache.kafka.common.TopicPartition;
 
@@ -19,8 +20,10 @@ import org.apache.kafka.common.TopicPartition;
  * key type with a pre-stringified partition number. The lag calculation needs the number, the
  * labels need the string, and keeping both meant carrying the same offsets in two maps.
  *
- * @param brokerCount                      total number of brokers
- * @param brokerAddresses                  map of broker-id → host:port
+ * @param brokerCount                      total number of brokers; empty on a shard that does not
+ *                                         report the broker metrics
+ * @param brokerAddresses                  map of broker-id → host:port; empty on a shard that
+ *                                         does not report the broker metrics
  * @param topicPartitionCounts             map of topic → partition count
  * @param partitions                       map of topic-partition → topology of that partition
  * @param currentOffsets                   map of topic-partition → latest offset
@@ -35,7 +38,7 @@ import org.apache.kafka.common.TopicPartition;
  *                                         or 0 before the first successful cycle
  */
 public record MetricSnapshot(
-        int brokerCount,
+        OptionalInt brokerCount,
         Map<String, String> brokerAddresses,
         Map<String, Integer> topicPartitionCounts,
         Map<TopicPartition, PartitionMetrics> partitions,

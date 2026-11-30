@@ -7,6 +7,7 @@ package io.strimzi.sova.metrics.collectors;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.OptionalInt;
 import java.util.concurrent.ExecutionException;
 
 import org.apache.kafka.clients.admin.Admin;
@@ -27,10 +28,13 @@ final class BrokerCollector {
     /**
      * Holds broker count and address map.
      *
-     * @param brokerCount number of brokers
+     * @param brokerCount number of brokers, empty when the broker metrics are not collected
      * @param addresses   broker address map
      */
-    record BrokerData(int brokerCount, Map<String, String> addresses) { }
+    record BrokerData(OptionalInt brokerCount, Map<String, String> addresses) {
+        /** What a shard that does not report the broker metrics uses instead of calling the cluster. */
+        static final BrokerData NONE = new BrokerData(OptionalInt.empty(), Map.of());
+    }
 
     /**
      * Describes the cluster and collects broker metadata.
@@ -47,6 +51,6 @@ final class BrokerCollector {
             addresses.put(String.valueOf(node.id()), node.host() + ":" + node.port());
         }
         LOGGER.debug("Discovered {} broker(s)", nodes.size());
-        return new BrokerData(nodes.size(), addresses);
+        return new BrokerData(OptionalInt.of(nodes.size()), addresses);
     }
 }
