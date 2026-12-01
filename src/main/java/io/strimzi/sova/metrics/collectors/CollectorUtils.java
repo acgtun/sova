@@ -8,7 +8,6 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ExecutionException;
-import java.util.function.Predicate;
 import java.util.regex.Pattern;
 
 import org.apache.kafka.common.KafkaFuture;
@@ -75,50 +74,24 @@ final class CollectorUtils {
      */
     static <K, V> Map<K, V> resolveAll(Map<K, KafkaFuture<V>> futures, String kind)
         throws InterruptedException, CollectionFailedException {
-        return resolveAll(futures, kind, failure -> false);
-    }
-
-    /**
-     * {@link #resolveAll(Map, String)} for a batch in which some failures are a normal answer
-     * rather than a lookup that went wrong.
-     *
-     * <p>An element that failed with an absent error is left out of the result and is not counted
-     * as a failure: it neither triggers the warning nor counts toward a wholly failed batch. A
-     * batch whose every element is absent therefore resolves to an empty map.
-     *
-     * @param futures per-element futures keyed by topic name, group id, or partition
-     * @param kind    what the keys are, used in the log and failure messages
-     * @param absent  whether a failure means the element legitimately has no value
-     * @param <K>     key type
-     * @param <V>     resolved value type
-     * @return the successfully resolved entries, never null
-     * @throws InterruptedException    if the collecting thread is interrupted
-     * @throws CollectionFailedException if elements failed for another reason and none resolved
-     */
-    static <K, V> Map<K, V> resolveAll(Map<K, KafkaFuture<V>> futures, String kind, Predicate<Throwable> absent)
-        throws InterruptedException, CollectionFailedException {
         Map<K, V> resolved = new HashMap<>(futures.size());
         Throwable lastFailure = null;
-        int failed = 0;
         for (Map.Entry<K, KafkaFuture<V>> entry : futures.entrySet()) {
             try {
                 resolved.put(entry.getKey(), entry.getValue().get());
             } catch (ExecutionException e) {
-                Throwable cause = e.getCause() != null ? e.getCause() : e;
-                LOGGER.debug("Skipping {} '{}' this cycle: {}", kind, entry.getKey(), cause.toString());
-                if (!absent.test(cause)) {
-                    lastFailure = cause;
-                    failed++;
-                }
+                lastFailure = e.getCause() != null ? e.getCause() : e;
+                LOGGER.debug("Skipping {} '{}' this cycle: {}", kind, entry.getKey(), lastFailure.toString());
             }
         }
 
+        int failed = futures.size() - resolved.size();
         if (failed == 0) {
             return resolved;
         }
 
         if (resolved.isEmpty()) {
-            throw new CollectionFailedException("All " + failed + " " + kind + " lookups failed this cycle", lastFailure);
+            throw new CollectionFailedException("All " + futures.size() + " " + kind + " lookups failed this cycle", lastFailure);
         }
 
         // Partial failure is the case this helper exists for, but it must not be invisible: a

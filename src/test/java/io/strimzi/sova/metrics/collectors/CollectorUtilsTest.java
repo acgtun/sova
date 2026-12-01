@@ -78,24 +78,6 @@ class CollectorUtilsTest {
     }
 
     @Test
-    void resolveAllDoesNotCountAnAbsentElementAsAFailure() throws Exception {
-        KafkaFutureImpl<String> gone = new KafkaFutureImpl<>();
-        gone.completeExceptionally(new UnknownTopicOrPartitionException("gone"));
-        KafkaFutureImpl<String> denied = new KafkaFutureImpl<>();
-        denied.completeExceptionally(new TopicAuthorizationException("denied"));
-
-        assertTrue(CollectorUtils.resolveAll(Map.<String, KafkaFuture<String>>of("gone", gone), "topic",
-                        failure -> failure instanceof UnknownTopicOrPartitionException).isEmpty(),
-                "a batch whose every element is absent is an empty answer, not a failed cycle");
-
-        CollectionFailedException thrown = assertThrows(CollectionFailedException.class,
-                () -> CollectorUtils.resolveAll(Map.<String, KafkaFuture<String>>of("gone", gone, "denied", denied),
-                        "topic", failure -> failure instanceof UnknownTopicOrPartitionException),
-                "absent elements must not hide that every real lookup failed");
-        assertInstanceOf(TopicAuthorizationException.class, thrown.getCause());
-    }
-
-    @Test
     void resolveAllReturnsEmptyForAnEmptyBatchWithoutThrowing() throws Exception {
         // A cluster that genuinely has no topics is not a failure, and must stay distinguishable
         // from one we were not allowed to ask about.

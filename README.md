@@ -127,8 +127,6 @@ It is sized so that a slow but healthy cycle is never cut off: the longest branc
 A cycle that misses the deadline is abandoned, logs a WARN, and counts in `sova_collection_failures_total`; the previous snapshot keeps being served.
 A dead cluster is still counted as a failed cycle after about one API timeout, not the full deadline, because the first call in each branch fails on its own.
 
-With sharding enabled, the deadline is 8 × the per-call timeout (480 s by default), because the consumer group branch can then wait for 3 more requests in sequence (see [Sharding](#sharding)).
-
 ### Sharding
 
 One instance collects every topic and consumer group in each cycle.
@@ -136,28 +134,26 @@ On a cluster with very many partitions or consumer groups, a cycle can take long
 To split the work, run several instances against the same cluster with the same `STRIMZI_SHARD_COUNT` and a different `STRIMZI_SHARD_INDEX` each.
 The include and exclude regexes must be the same on all of them.
 
-- Each topic and each consumer group is reported by exactly one shard, chosen from its name alone (CRC-32 of the name, then [jump consistent hash](https://arxiv.org/abs/1406.2294)).
+- Each topic and each consumer group is assigned to exactly one shard, chosen from its name alone (CRC-32 of the name, then [jump consistent hash](https://arxiv.org/abs/1406.2294)).
   Topics and groups are assigned independently, and instances do not talk to each other.
+- The `kafka_topic_*` series of a topic are reported by the topic's shard.
+- `kafka_consumergroup_members` and `kafka_consumergroup_state` are reported by the group's shard.
+- The committed offset and lag series of a group on a topic are reported by the topic's shard, which already has that topic's latest offsets.
 - `kafka_brokers` and `kafka_broker_info` are reported by shard `0` only.
 - The include and exclude regexes apply first; sharding then splits what they select.
-- Lag is complete on every shard: a group whose topic belongs to another shard still gets its lag series.
-  Its shard fetches partition counts and latest offsets for those topics only, without reporting `kafka_topic_*` series for them.
 
 Every Kafka series therefore comes from one instance, and a `sum()` over all instances counts each series once.
 The `sova_*`, `process_*` and `jvm_*` families are exported by every instance.
-A group's series and the `kafka_topic_*` series of its topic often come from different instances, so a query that joins them has to leave the instance labels out of the match, for example with `on (job, topic, partition)` when `job` identifies the Kafka cluster.
+A group's lag and offset series come from the same instance as the `kafka_topic_*` series of their topic, but its `kafka_consumergroup_members` and `kafka_consumergroup_state` series often do not, so a query that joins those has to leave the instance labels out of the match, for example with `on (job, consumergroup)` when `job` identifies the Kafka cluster.
 
 Two things limit what adding shards saves:
 
 - Every shard still lists the topics and the consumer groups of the whole cluster in each cycle, and the topic listing carries the metadata of every partition.
-- A shard looks up the partition metadata and latest offsets of the other shards' topics that its groups have committed offsets on.
-  A topic consumed by groups of several shards is therefore looked up by each of those shards.
+- Every shard fetches the committed offsets of every selected consumer group and keeps those on its own topics, so the cluster serves the offset fetch for all groups once per shard in each cycle.
 
-The describe and offset requests otherwise cover only a shard's own topics and groups.
+The describe requests and the latest-offset lookups cover only a shard's own topics and groups.
 
 A cycle fails when every lookup of one kind fails, and on a shard that can be a small set, down to a single topic whose partitions have no leader.
-Two cases are not failures for the topics of other shards: a topic that no longer exists is skipped, and when none of their latest offsets can be read, the lag of their committed partitions is left out of that cycle and the cycle still counts as successful.
-The second case shows only as a warning in the log and as `kafka_consumergroup_lag_sum` going absent for those topics, so alert on that as well (see the note on `absent_over_time` above).
 
 A StatefulSet can set the index from the pod index label (Kubernetes 1.28 or newer):
 

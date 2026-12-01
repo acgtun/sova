@@ -5,7 +5,6 @@
 package io.strimzi.sova.metrics.collectors;
 
 import java.time.Duration;
-import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -127,7 +126,7 @@ public class MetricsCollector {
 
         BrokerData brokerData;
         TopicData topicData;
-        GroupBranchData groupData;
+        ConsumerGroupData groupData;
 
         // The three branches share no state and no ordering: describeCluster stands alone, and
         // the topic chain and the group chain never read each other. Only the lag arithmetic
@@ -143,7 +142,8 @@ public class MetricsCollector {
                     ? BrokerCollector.collect(admin) : BrokerData.NONE);
                 Future<TopicData> topics =
                     branches.submit(() -> TopicCollector.collect(admin, config));
-                Future<GroupBranchData> groups = branches.submit(this::collectGroups);
+                Future<ConsumerGroupData> groups =
+                    branches.submit(() -> ConsumerGroupCollector.collect(admin, config));
 
                 // Every wait is bounded by one deadline for the whole cycle, so a branch stuck in
                 // the AdminClient cannot hold the cycle, and with it the schedule, forever.
@@ -158,10 +158,9 @@ public class MetricsCollector {
             }
         }
 
-        // Lag reads the high-water marks of the lag-only topics too, but the topic series below
-        // come from topicData alone: those topics are reported by the shard that owns them.
-        ConsumerGroupData cgData = ConsumerGroupCollector.computeLag(
-            groupData.groups(), this::reportsTopic, topicData.withLagTopics(groupData.lagTopics()));
+        // On a sharded instance the committed offsets are already limited to this shard's topics,
+        // so every high-water mark lag needs is in topicData.
+        ConsumerGroupData cgData = ConsumerGroupCollector.computeLag(groupData, this::reportsTopic, topicData);
 
         registry.update(
             new MetricSnapshot(
@@ -187,40 +186,6 @@ public class MetricsCollector {
             topicData.partitions()
                 .size(), cgData.members()
                 .size());
-    }
-
-    /**
-     * What the group branch returns.
-     *
-     * @param groups    the groups' membership, state and committed offsets
-     * @param lagTopics partition counts and high-water marks of topics the groups commit to that
-     *                  another shard collects; empty when not sharded
-     */
-    private record GroupBranchData(ConsumerGroupData groups, TopicData lagTopics) { }
-
-    /**
-     * The group branch: collects the groups and, on a sharded instance, the topic data that lag
-     * needs and the topic branch does not collect.
-     */
-    private GroupBranchData collectGroups()
-        throws ExecutionException, InterruptedException, CollectionFailedException {
-        ConsumerGroupData groups = ConsumerGroupCollector.collect(admin, config);
-        if (!shard.isSharded()) {
-            return new GroupBranchData(groups, TopicData.EMPTY);
-        }
-        // Ownership depends on the name alone, so this needs nothing from the topic branch and
-        // the two branches stay concurrent.
-        Set<String> lagOnly = ConsumerGroupCollector.committedTopics(groups, this::collectedOnlyForLag);
-        return new GroupBranchData(groups, TopicCollector.collectForLag(admin, lagOnly));
-    }
-
-    /**
-     * @param topic a topic one of this instance's groups has committed offsets on
-     * @return whether the group branch must look the topic up for lag: it is reported, so its lag
-     *         is too, but by another shard, so the topic branch does not collect it
-     */
-    boolean collectedOnlyForLag(String topic) {
-        return reportsTopic(topic) && !shard.owns(topic);
     }
 
     private boolean reportsTopic(String topic) {

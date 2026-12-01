@@ -19,7 +19,6 @@ import org.apache.kafka.clients.admin.TopicDescription;
 import org.apache.kafka.common.KafkaFuture;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.TopicPartitionInfo;
-import org.apache.kafka.common.errors.UnknownTopicOrPartitionException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -38,10 +37,9 @@ final class TopicCollector {
     /**
      * Holds all topic-level collected data.
      *
-     * <p>Topology is always present for every partition of this instance's own topics described
-     * this cycle; offsets are not, because a partition whose {@code listOffsets} call failed is
-     * dropped individually. Hence the separate maps rather than one wider value. Topics collected
-     * only for lag have partition counts and latest offsets, and nothing else.
+     * <p>Topology is always present for every partition described this cycle; offsets are not,
+     * because a partition whose {@code listOffsets} call failed is dropped individually. Hence
+     * the separate maps rather than one wider value.
      *
      * @param topicPartitionCounts partition counts per topic
      * @param partitions           topology per partition
@@ -52,27 +50,6 @@ final class TopicCollector {
                      Map<TopicPartition, PartitionMetrics> partitions,
                      Map<TopicPartition, Long> latestOffsets,
                      Map<TopicPartition, Long> earliestOffsets) {
-
-        static final TopicData EMPTY = new TopicData(Map.of(), Map.of(), Map.of(), Map.of());
-
-        /**
-         * Adds the partition counts and high-water marks of topics collected only for lag.
-         * The result is for {@code ConsumerGroupCollector.computeLag} alone: the topic series
-         * must still come from this instance's own topics.
-         *
-         * @param lagOnly what {@link #collectForLag(Admin, Set)} returned
-         * @return this data plus {@code lagOnly}'s partition counts and latest offsets
-         */
-        TopicData withLagTopics(TopicData lagOnly) {
-            if (lagOnly.topicPartitionCounts().isEmpty()) {
-                return this;
-            }
-            Map<String, Integer> counts = new HashMap<>(topicPartitionCounts);
-            counts.putAll(lagOnly.topicPartitionCounts());
-            Map<TopicPartition, Long> latest = new HashMap<>(latestOffsets);
-            latest.putAll(lagOnly.latestOffsets());
-            return new TopicData(counts, partitions, latest, earliestOffsets);
-        }
     }
 
     private record OffsetData(Map<TopicPartition, Long> latest, Map<TopicPartition, Long> earliest) {
@@ -109,62 +86,6 @@ final class TopicCollector {
             CollectorUtils.resolveAll(admin.describeTopics(filtered)
                 .topicNameValues(), "topic");
         return buildTopicData(admin, descriptions);
-    }
-
-    /**
-     * Collects what lag needs, and nothing else, for topics that another shard reports but that
-     * this shard's consumer groups commit to: partition counts (for the {@code -1} of uncommitted
-     * partitions) and high-water marks. No topology and no earliest offsets, since no topic series
-     * is exported for these topics here.
-     *
-     * @param admin  Kafka AdminClient
-     * @param topics topics to collect, possibly empty
-     * @return partition counts and latest offsets, the other maps empty; a topic that no longer
-     *         exists is left out, and so are the latest offsets when none could be read
-     * @throws InterruptedException      on thread interrupt
-     * @throws CollectionFailedException if topic lookups failed for another reason than the topic
-     *                                   being gone, and none succeeded
-     */
-    static TopicData collectForLag(Admin admin, Set<String> topics)
-        throws InterruptedException, CollectionFailedException {
-        if (topics.isEmpty()) {
-            return TopicData.EMPTY;
-        }
-        // These names come from committed offsets, which the broker drops only shortly after a
-        // topic is deleted. A topic that is gone is therefore an expected answer and not a failed
-        // lookup, which would fail the cycle when it is the only lag-only topic.
-        Map<String, TopicDescription> descriptions = CollectorUtils.resolveAll(
-            admin.describeTopics(topics).topicNameValues(), "lag-only topic",
-            failure -> failure instanceof UnknownTopicOrPartitionException);
-        if (descriptions.isEmpty()) {
-            return TopicData.EMPTY;
-        }
-
-        Map<String, Integer> partitionCounts = new HashMap<>();
-        Map<TopicPartition, OffsetSpec> latestReq = new HashMap<>();
-        for (Map.Entry<String, TopicDescription> entry : descriptions.entrySet()) {
-            List<TopicPartitionInfo> infos = entry.getValue().partitions();
-            partitionCounts.put(entry.getKey(), infos.size());
-            for (TopicPartitionInfo info : infos) {
-                latestReq.put(new TopicPartition(entry.getKey(), info.partition()), OffsetSpec.latest());
-            }
-        }
-
-        return new TopicData(partitionCounts, Map.of(), latestOffsetsForLag(admin, latestReq), Map.of());
-    }
-
-    private static Map<TopicPartition, Long> latestOffsetsForLag(Admin admin, Map<TopicPartition, OffsetSpec> request)
-        throws InterruptedException {
-        try {
-            return resolveOffsets(admin.listOffsets(request), request.keySet(), "latest offset for lag-only partition");
-        } catch (CollectionFailedException e) {
-            // This batch can be one topic whose partitions have no leader. Failing the cycle for
-            // that would freeze everything else this instance reports, so the lag of these topics
-            // is left out instead, as it is for such partitions without sharding.
-            LOGGER.warn("No latest offset for any of {} lag-only partitions this cycle, their lag is not reported: {}",
-                request.size(), String.valueOf(e.getCause()));
-            return Map.of();
-        }
     }
 
     private static TopicData buildTopicData(Admin admin, Map<String, TopicDescription> descriptions)

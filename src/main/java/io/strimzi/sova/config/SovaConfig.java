@@ -55,7 +55,7 @@ public final class SovaConfig {
      *
      * <p>The timeout multiplied is {@link #getAdminApiTimeoutMs()}, the client's effective
      * per-call timeout, so the deadline follows the client when {@code request.timeout.ms} is
-     * raised. That value is a Kafka INT, so 8 times it cannot overflow a long.
+     * raised. That value is a Kafka INT, so 5 times it cannot overflow a long.
      *
      * <p>Why 5: the longest branch makes 4 sequential Admin requests (groups: {@code listGroups},
      * the rare {@code describeCluster}, {@code describeConsumerGroups},
@@ -68,14 +68,6 @@ public final class SovaConfig {
      * <p>If a collector gains another sequential Admin call, bump this constant.
      */
     private static final long CYCLE_API_CALLS = 5;
-
-    /**
-     * {@link #CYCLE_API_CALLS} for a sharded instance. The group branch then also looks up the
-     * topics its groups commit to but another shard owns, with {@code describeTopics} (two
-     * requests) and {@code listOffsets}: 3 more sequential requests than {@link #CYCLE_API_CALLS}
-     * allows for.
-     */
-    private static final long SHARDED_CYCLE_API_CALLS = CYCLE_API_CALLS + 3;
 
     /**
      * Compiled regex selecting which consumer groups are reported.
@@ -435,11 +427,10 @@ public final class SovaConfig {
 
     /**
      * @return deadline for one collection cycle in milliseconds: {@link #CYCLE_API_CALLS} ×
-     *         {@link #getAdminApiTimeoutMs()}, or {@link #SHARDED_CYCLE_API_CALLS} × when sharded,
-     *         a backstop for a branch that never returns
+     *         {@link #getAdminApiTimeoutMs()}, a backstop for a branch that never returns
      */
     public long getCollectTimeoutMs() {
-        return (shard.isSharded() ? SHARDED_CYCLE_API_CALLS : CYCLE_API_CALLS) * adminApiTimeoutMs;
+        return CYCLE_API_CALLS * adminApiTimeoutMs;
     }
 
     /** @return which slice of the cluster this instance reports */

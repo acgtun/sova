@@ -53,7 +53,7 @@ There is no resource filtering.
 **`metrics/collectors/MetricsCollector`** — Class scheduled periodically on a virtual thread.
 Orchestrates one collection cycle by running `BrokerCollector` (only on the shard that reports the broker metrics), `TopicCollector`, and `ConsumerGroupCollector` concurrently on virtual threads, then computes lag from their results, assembles a `MetricSnapshot` and calls `registry.update(snapshot)`.
 `collect()` never throws — a scheduled task that throws is cancelled silently and never runs again, which would freeze the pod without ever failing liveness.
-Every wait on a branch is bounded by one deadline for the whole cycle, `SovaConfig.getCollectTimeoutMs()` (5 × `getAdminApiTimeoutMs()`, or 8 × on a sharded instance; the reasoning is on `SovaConfig.CYCLE_API_CALLS` and `SHARDED_CYCLE_API_CALLS`); missing it throws `java.util.concurrent.TimeoutException`, the branches are interrupted, and the cycle fails.
+Every wait on a branch is bounded by one deadline for the whole cycle, `SovaConfig.getCollectTimeoutMs()` (5 × `getAdminApiTimeoutMs()`; the reasoning is on `SovaConfig.CYCLE_API_CALLS`); missing it throws `java.util.concurrent.TimeoutException`, the branches are interrupted, and the cycle fails.
 Failures are swallowed by level: `InterruptedException` restores the interrupt flag and logs DEBUG (shutdown, not a failure), the deadline's `TimeoutException` logs WARN, any other `Exception` logs WARN, `Throwable` logs ERROR.
 None of them update the registry's snapshot, so stale metrics continue to be served.
 Every finished cycle calls `registry.recordCycle(elapsed, succeeded)`; the `TimeoutException`, `Exception` and `Throwable` paths count as failures, the `InterruptedException` path records nothing.
@@ -66,20 +66,17 @@ Calls `describeCluster()` and returns broker count and address map as a `BrokerD
 Calls `listTopics()` (with `listInternal(true)`, so `__consumer_offsets` and `__transaction_state` are reported, as in Kafka Exporter; `STRIMZI_TOPIC_EXCLUDE_REGEX=__.*` drops them) + `describeTopics()` for topic/partition topology, then `listOffsets()` (latest+earliest) for offsets.
 Uses per-element futures so a single deleted topic does not abort the whole cycle.
 Returns a `TopicData` record.
-`collectForLag()` is the smaller lookup a sharded instance makes for topics of other shards: partition counts and latest offsets only (see invariant 11).
 
 **`metrics/collectors/ConsumerGroupCollector`** — Stateless collector.
 `collect()` calls `listGroups()` to list and filter consumer groups, `describeConsumerGroups()` for membership/state, and `listConsumerGroupOffsets()` for committed offsets; it needs no topic data, so it runs concurrently with `TopicCollector`.
 `computeLag()` is a separate pure step, run by `MetricsCollector` once both branches are in: it computes offsets and lag against the `TopicData`.
-`committedTopics()` lists the topics the collected groups have committed offsets on, which is how a sharded instance finds the topics to pass to `collectForLag()`.
+On a sharded instance it describes only the groups the shard owns, but fetches the committed offsets of every listed group and keeps those on the shard's own topics (see invariant 11).
 Uses per-element futures so a single deleted group does not abort the whole cycle.
 `listGroups()` follows the same rule through `requireUsableListing()`: its `valid()` future never fails, so an empty listing with an error from every broker (counted with `describeCluster()`, only on that path) throws `CollectionFailedException` rather than publishing a cycle with no group series.
 Returns a `ConsumerGroupData` record.
 
 **`metrics/collectors/CollectorUtils`** — Stateless helpers shared by all three collectors: `matches(value, include, exclude)` applies the include/exclude pattern pair, and `resolveAll(futures, kind)` resolves a map of per-element `KafkaFuture` values, dropping failures individually instead of failing the whole batch.
 If every element of a non-empty batch fails, `resolveAll` throws `CollectionFailedException` instead, so a total failure (for example a revoked ACL) is not published as an empty successful cycle.
-The overload taking an `absent` predicate leaves out, and does not count as failed, an element whose failure is a normal answer.
-
 **`http/HttpServers`** — Owns both JDK `HttpServer` listeners: applies the JDK resource limits the platform leaves unset, registers the contexts, starts them on virtual-thread executors, and stops them on close.
 `/metrics` is served by Prometheus' own `MetricsHandler`; `/healthy` and `/ready` by Sova's handlers.
 
@@ -156,9 +153,8 @@ mvn test -Dtest=MetricsRegistryTest
     Branches must block only in interruptible waits (today every branch wait is `KafkaFuture.get()`), because after the deadline `close()` waits for the interrupted branches to unwind.
 11. **With sharding, every Kafka series comes from exactly one instance.**
     `Shard.owns()` assigns each topic and each group to one shard from its name alone (CRC-32 of the UTF-8 name, then jump consistent hash); `Shard.ownsBrokerMetrics()` gives the broker metrics to shard 0, whose registry alone starts with `kafka_brokers 0`.
-    Lag does not depend on topic ownership: on a sharded instance the group branch calls `TopicCollector.collectForLag()` for the topics its groups commit to that another shard owns, and `computeLag()` reads them through `TopicData.withLagTopics()`; the topic series still come from the instance's own topics only.
-    Those topic names come from committed offsets, which the broker drops only shortly after a topic is deleted, so `collectForLag()` treats `UnknownTopicOrPartitionException` as an absent topic and not as a failed lookup.
-    Its `listOffsets` batch can be a single topic, so when every lookup in it fails the lag of their committed partitions is left out instead of failing the cycle.
+    A group's members and state come from the group's shard, but its committed offsets and lag on a topic come from the topic's shard: `ConsumerGroupCollector.collect()` fetches the offsets of every listed group and keeps only those on owned topics, so `computeLag()` finds every high-water mark it needs in the instance's own `TopicData`.
+    No shard looks up another shard's topics, which keeps the cycle at the 5 calls of `SovaConfig.CYCLE_API_CALLS`; the cost is that every shard sends the offset fetch for all groups.
     Never change the hash: instances of different versions must agree on ownership during a rolling update, and `ShardTest` pins the owner of fixed names.
 
 ---

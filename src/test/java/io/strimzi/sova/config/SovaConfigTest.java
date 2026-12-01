@@ -228,11 +228,11 @@ class SovaConfigTest {
     }
 
     @Test
-    void shardedCycleDeadlineCoversTheExtraLagRequests() {
+    void shardingDoesNotChangeTheCycleDeadline() {
         SovaConfig config = shard(1, 3);
 
         assertEquals(60_000L, config.getAdminApiTimeoutMs());
-        assertEquals(480_000L, config.getCollectTimeoutMs());
+        assertEquals(300_000L, config.getCollectTimeoutMs());
     }
 
     @Test

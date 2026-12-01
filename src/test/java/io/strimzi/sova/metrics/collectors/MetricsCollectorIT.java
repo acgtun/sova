@@ -276,7 +276,7 @@ class MetricsCollectorIT {
     /**
      * Shards split the work, not the output: together they must export exactly the series one
      * unsharded instance exports, each by one shard only. The groups commit to topics owned by
-     * other shards, so this also covers lag computed from lag-only topic data.
+     * other shards, so this also covers lag reported by the topic's shard rather than the group's.
      */
     @Test
     void shardsTogetherExportWhatOneInstanceExports() throws Exception {
@@ -322,16 +322,6 @@ class MetricsCollectorIT {
     }
 
     /**
-     * A real broker must report a missing topic the way {@code collectForLag} expects, or a topic
-     * deleted while a group of another shard still has offsets on it would fail that shard's cycle.
-     */
-    @Test
-    void lagOnlyTopicThatDoesNotExistIsSkipped() throws Exception {
-        assertTrue(TopicCollector.collectForLag(admin, Set.of("lag-only-topic-that-does-not-exist"))
-                .topicPartitionCounts().isEmpty());
-    }
-
-    /**
      * With more shards than names, or narrow regexes, a shard can own no topic and no group. Its
      * cycle must still succeed, with empty Admin requests, and export no Kafka series for them.
      */
@@ -364,36 +354,37 @@ class MetricsCollectorIT {
     }
 
     /**
-     * The group branch must look up only the reported topics of other shards. Looking up more
-     * would not change a single exported series, only cost Admin requests, so no other test
-     * would notice.
+     * A shard must describe only its own topics and groups, even when its groups commit to
+     * another shard's topics. Describing more would not change a single exported series, only
+     * cost Admin requests, so no other test would notice.
      */
     @Test
-    void groupBranchLooksUpOnlyReportedTopicsOfOtherShards() throws Exception {
+    void shardDescribesOnlyItsOwnTopicsAndGroups() throws Exception {
         int shards = 2;
-        String group = "lookup-group";
-        int shard = ownerOf(group, shards);
-        String own = nameOwnedBy("lookup-own-", shard, shards);
-        String foreign = nameOwnedBy("lookup-foreign-", 1 - shard, shards);
-        String excluded = nameOwnedBy("lookup-excluded-", 1 - shard, shards);
-        for (String topic : List.of(own, foreign, excluded)) {
+        int shard = 0;
+        String ownTopic = nameOwnedBy("describe-own-topic-", shard, shards);
+        String foreignTopic = nameOwnedBy("describe-foreign-topic-", 1 - shard, shards);
+        String ownGroup = nameOwnedBy("describe-own-group-", shard, shards);
+        String foreignGroup = nameOwnedBy("describe-foreign-group-", 1 - shard, shards);
+        for (String topic : List.of(ownTopic, foreignTopic)) {
             admin.createTopics(List.of(new NewTopic(topic, 1, (short) 1))).all().get();
-            commit(topic, 0, group, 0);
+            for (String group : List.of(ownGroup, foreignGroup)) {
+                commit(topic, 0, group, 0);
+            }
         }
         Map<String, String> env = new HashMap<>(shardEnv(shard, shards));
-        env.put("STRIMZI_TOPIC_EXCLUDE_REGEX", "lookup-excluded-.*");
+        env.put("STRIMZI_TOPIC_REGEX", "describe-.*");
+        env.put("STRIMZI_GROUP_REGEX", "describe-.*");
         Admin recording = mock(Admin.class, delegatesTo(admin));
 
         collectWith(recording, env);
 
-        verify(recording, times(1).description("the other shard's topic is looked up once"))
-                .describeTopics(naming(foreign));
-        verify(recording, times(1).description("the own topic comes from the topic branch alone"))
-                .describeTopics(naming(own));
-        verify(recording, never().description("the two branches describe different topics"))
-                .describeTopics(naming(own, foreign));
-        verify(recording, never().description("an excluded topic has no lag series, so it is not looked up"))
-                .describeTopics(naming(excluded));
+        verify(recording, times(1)).describeTopics(naming(ownTopic));
+        verify(recording, never().description("the other shard's topic is not described"))
+                .describeTopics(naming(foreignTopic));
+        verify(recording, times(1)).describeConsumerGroups(naming(ownGroup));
+        verify(recording, never().description("the other shard's group is not described"))
+                .describeConsumerGroups(naming(foreignGroup));
     }
 
     // -- helpers --
@@ -428,7 +419,7 @@ class MetricsCollectorIT {
     }
 
     /**
-     * @return a matcher for a {@code describeTopics} request that names all of the given topics
+     * @return a matcher for a describe request that names all of the given topics or groups
      */
     private static Collection<String> naming(String... topics) {
         return argThat(request -> request.containsAll(List.of(topics)));
